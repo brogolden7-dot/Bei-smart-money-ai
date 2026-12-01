@@ -18,7 +18,7 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 st.title("📈 GOLDEN SMART MONEY AI")
-st.caption("Scalping BEI • Volume Confirmation • Smart Entry Protection • Freshness • VWAP • EMA • MACD • RSI • Risk sizing")
+st.caption("Scalping BEI • Volume Data Integrity • Smart Entry Protection • VWAP • EMA • MACD • RSI • Risk-based lot sizing")
 st.warning(
     "Alat bantu analisis, bukan robot auto-trading. Data Yahoo Finance dapat terlambat/tidak lengkap. "
     "Sinyal hanya kandidat; periksa order book, spread, antrean, dan kondisi pasar sebelum transaksi."
@@ -91,7 +91,7 @@ def jakarta_timestamp(value):
     return ts.tz_convert(JAKARTA)
 
 def completed_intraday_frame(frame, interval, now=None):
-    """Buang candle terakhir yang belum selesai; umur data dihitung sejak candle selesai."""
+    """Buang candle terakhir bila interval candle tersebut belum selesai."""
     x = frame.copy().dropna().sort_index()
     if x.empty:
         return x, None, None
@@ -104,8 +104,9 @@ def completed_intraday_frame(frame, interval, now=None):
     if x.empty:
         return x, last_ts, None
     used_ts = jakarta_timestamp(x.index[-1])
-    candle_end = used_ts.to_pydatetime() + timedelta(minutes=minutes)
-    age_minutes = max(0.0, (now - candle_end).total_seconds() / 60.0)
+    # Ukur umur sejak candle selesai, bukan sejak candle mulai.
+    candle_close_ts = used_ts.to_pydatetime() + timedelta(minutes=minutes)
+    age_minutes = max(0.0, (now - candle_close_ts).total_seconds() / 60.0)
     return x, used_ts, age_minutes
 
 def normalize_validation_file(frame):
@@ -224,8 +225,23 @@ def analyze_intraday(ticker, frame, daily_info, capital, risk_pct, max_positions
     vwap_series = pv.groupby(dates).cumsum() / volume.groupby(dates).cumsum().replace(0, np.nan)
     vwap_now = safe_float(vwap_series.iloc[-1])
     price = safe_float(close.iloc[-1])
-    vol_avg = safe_float(volume.iloc[-21:-1].mean(), 0)
-    vol_ratio = safe_float(volume.iloc[-1] / vol_avg, 0) if vol_avg > 0 else 0
+    # Validasi volume: pisahkan nilai nol, hilang, negatif, dan baseline tidak memadai.
+    vol_last_raw = safe_float(volume.iloc[-1])
+    vol_avg_raw = safe_float(volume.iloc[-21:-1].mean())
+    vol_last_3_raw = safe_float(volume.tail(3).mean())
+    if not np.isfinite(vol_last_raw) or not np.isfinite(vol_avg_raw) or not np.isfinite(vol_last_3_raw):
+        volume_status = "DATA VOLUME INVALID"
+    elif vol_last_raw < 0 or vol_avg_raw < 0 or vol_last_3_raw < 0:
+        volume_status = "DATA VOLUME INVALID"
+    elif vol_last_raw == 0:
+        volume_status = "VOLUME ZERO"
+    elif vol_avg_raw <= 0:
+        volume_status = "BASELINE VOLUME INVALID"
+    else:
+        volume_status = "VOLUME VALID"
+    vol_avg = vol_avg_raw if np.isfinite(vol_avg_raw) and vol_avg_raw > 0 else 0.0
+    vol_ratio = (vol_last_raw / vol_avg) if vol_avg > 0 and np.isfinite(vol_last_raw) else np.nan
+    vol_last3_ratio = (vol_last_3_raw / vol_avg) if vol_avg > 0 and np.isfinite(vol_last_3_raw) else np.nan
     atr_now = safe_float(atr(x, 14).iloc[-1], price * 0.005)
     support = safe_float(low.tail(8).min(), price * 0.98)
     ema9_now, ema20_now = safe_float(ema9.iloc[-1]), safe_float(ema20.iloc[-1])
@@ -238,10 +254,7 @@ def analyze_intraday(ticker, frame, daily_info, capital, risk_pct, max_positions
 
     avg_turnover = daily_info["avg_turnover"]
     liquidity_ok = avg_turnover >= min_turnover
-    # Default freshness yang lebih ketat: 10 menit untuk 5m, 20 menit untuk 15m.
-    freshness_limit = 10 if interval == "5m" else 20
-    freshness_limit = min(max_candle_age, freshness_limit)
-    candle_fresh = age_minutes is not None and age_minutes <= freshness_limit
+    candle_fresh = age_minutes is not None and age_minutes <= max_candle_age
     distance_vwap = abs(price / vwap_now - 1) * 100 if vwap_now and np.isfinite(vwap_now) else 99
 
     score = 0
@@ -251,14 +264,13 @@ def analyze_intraday(ticker, frame, daily_info, capital, risk_pct, max_positions
     score += 10 if macd_bull else 0
     score += 5 if macd_rising else 0
     score += 10 if 50 <= rsi_now <= 68 else (5 if 45 <= rsi_now < 50 or 68 < rsi_now <= 70 else 0)
-    score += 10 if vol_ratio >= 1.5 else (5 if vol_ratio >= 1.2 else 0)
+    score += 10 if np.isfinite(vol_ratio) and vol_ratio >= 1.5 else (5 if np.isfinite(vol_ratio) and vol_ratio >= 1.2 else 0)
     score += 5 if breakout else 0
     score += 5 if liquidity_ok else 0
 
     # Anti-chasing: breakout tidak boleh menjadi alasan membeli jika harga terlalu jauh dari VWAP.
-    volume_confirmed = vol_ratio >= 1.20 and safe_float(volume.iloc[-1], 0) > 0
     entry_ok = (above_vwap and distance_vwap <= 1.0 and 45 <= rsi_now <= 70
-                and intraday_up and macd_bull and volume_confirmed)
+                and intraday_up and macd_bull)
     atr_stop = price - 1.2 * atr_now if atr_now > 0 else price * 0.99
     support_stop = support * 0.998
     stop = max(atr_stop, support_stop)
@@ -286,7 +298,8 @@ def analyze_intraday(ticker, frame, daily_info, capital, risk_pct, max_positions
     if not market_open: warnings.append("Pasar di luar sesi reguler")
     if not candle_fresh: warnings.append(f"Data candle usang ({age_minutes:.0f} menit)" if age_minutes is not None else "Waktu candle tidak terbaca")
     if not liquidity_ok: warnings.append("Likuiditas harian di bawah batas")
-    if not volume_confirmed: warnings.append(f"Volume belum konfirmasi (<1,20x; saat ini {vol_ratio:.2f}x)")
+    if volume_status != "VOLUME VALID": warnings.append(volume_status)
+    elif vol_ratio < 1.2: warnings.append(f"Volume belum konfirmasi ({vol_ratio:.2f}x < 1,20x)")
     if stop_pct > 2.5: warnings.append("Jarak SL >2,5%: kurang ideal untuk scalping")
     if rsi_now > 70: warnings.append("RSI terlalu panas")
     if distance_vwap > 1.0: warnings.append("Harga terlalu jauh dari VWAP")
@@ -295,6 +308,7 @@ def analyze_intraday(ticker, frame, daily_info, capital, risk_pct, max_positions
 
     # BUY hanya jika semua pengaman terpenuhi.
     buy_ok = (market_open and candle_fresh and liquidity_ok and entry_ok and
+              volume_status == "VOLUME VALID" and vol_ratio >= 1.2 and
               stop_pct <= 2.5 and lots > 0 and risk_per_share > 0)
     if buy_ok and score >= 75:
         signal = "BUY CANDIDATE"
@@ -309,7 +323,13 @@ def analyze_intraday(ticker, frame, daily_info, capital, risk_pct, max_positions
         "Waktu candle terakhir": last_candle_ts.strftime("%Y-%m-%d %H:%M:%S %Z"),
         "Umur data (menit)": age_minutes, "Data segar": "Ya" if candle_fresh else "Tidak",
         "EMA9": ema9_now, "EMA20 intraday": ema20_now, "RSI intraday": rsi_now,
-        "Volume x 20 candle": vol_ratio, "Avg nilai transaksi 20D (Rp)": avg_turnover,
+        "Volume candle terakhir": vol_last_raw,
+        "Rata-rata volume 20 candle": vol_avg,
+        "Rata-rata volume 3 candle": vol_last3_raw,
+        "Volume x 20 candle": vol_ratio,
+        "Volume 3 candle x baseline": vol_last3_ratio,
+        "Status volume": volume_status,
+        "Avg nilai transaksi 20D (Rp)": avg_turnover,
         "Skor": int(score), "Sinyal": signal,
         "Trend harian": "Uptrend" if daily_info["daily_trend"] else "Belum uptrend",
         "MACD bullish": "Ya" if macd_bull else "Tidak", "Breakout 6 candle": "Ya" if breakout else "Tidak",
@@ -327,7 +347,7 @@ with st.sidebar:
     max_positions = st.selectbox("Maksimal posisi bersamaan", [1, 2, 3], index=1)
     active_positions = st.number_input("Posisi yang sedang terbuka", min_value=0, max_value=3, value=0, step=1)
     fee_pct = st.number_input("Buffer biaya + slippage estimasi (%)", min_value=0.0, max_value=2.0, value=0.30, step=0.05)
-    max_candle_age = st.selectbox("Batas umur candle (menit)", [10, 20, 25], index=0, help="Batas BUY efektif maksimal 10 menit untuk 5m dan 20 menit untuk 15m.")
+    max_candle_age = st.selectbox("Maksimal umur candle (menit)", [10, 18, 25, 35], index=1)
     min_turnover = st.number_input("Minimal rata-rata nilai transaksi 20D (Rp)", min_value=0, value=1_000_000_000, step=500_000_000, format="%d")
     shortlist_size = st.selectbox("Maksimal saham diperiksa intraday", [10, 20, 30, 40, 50], index=2)
     interval_choice = st.selectbox("Timeframe intraday", ["5 menit (utama)", "15 menit (alternatif)"], index=0)
@@ -428,7 +448,7 @@ if scan:
 if "scalp_results" in st.session_state:
     df = st.session_state["scalp_results"].copy()
     st.subheader("🏆 Ranking kandidat scalping")
-    st.caption(f"Waktu scan: {st.session_state.get('scan_time','-')} • Interval: {st.session_state.get('scan_interval','-')} • BUY wajib volume ≥1,20x")
+    st.caption(f"Waktu scan: {st.session_state.get('scan_time','-')} • Interval: {st.session_state.get('scan_interval','-')} • BUY wajib volume valid ≥1,20x")
     candidates = df[df["Sinyal"] == "BUY CANDIDATE"]
     a, b, c = st.columns(3)
     a.metric("BUY Candidate", len(candidates))
@@ -440,7 +460,7 @@ if "scalp_results" in st.session_state:
     st.markdown("#### ⭐ Top 5 kandidat hasil ranking")
     st.dataframe(
         top5[["Kode", "Harga entry indikatif", "Sinyal", "Skor", "RSI intraday",
-              "Volume x 20 candle", "Waktu candle terakhir", "Umur data (menit)", "Stop loss", "TP1 (1R)", "TP2 (2R)", "TP3 (3R)",
+              "Volume x 20 candle", "Status volume", "Volume 3 candle x baseline", "Waktu candle terakhir", "Umur data (menit)", "Stop loss", "TP1 (1R)", "TP2 (2R)", "TP3 (3R)",
               "Lot estimasi", "Risiko estimasi (Rp)", "Catatan"]],
         use_container_width=True, hide_index=True
     )
@@ -496,7 +516,7 @@ if "scalp_results" in st.session_state:
 
 st.divider()
 st.caption(
-    "GOLDEN SMART MONEY AI • Scalping v1.3 Volume Confirmation & Smart Execution Protection. Risiko default 2% = Rp200.000 dari modal Rp10 juta. "
+    "GOLDEN SMART MONEY AI • Scalping v1.3.1 Volume Data Integrity. Risiko default 2% = Rp200.000 dari modal Rp10 juta. "
     "Lot dibatasi risiko, alokasi modal, dan buffer biaya/slippage estimasi; angka aktual bergantung broker dan eksekusi."
 )
 
