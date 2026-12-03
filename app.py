@@ -379,7 +379,7 @@ def analyze_intraday(ticker, frame, daily_info, capital, risk_pct,
         "EMA9": ema9_now, "EMA20 intraday": ema20_now, "RSI intraday": rsi_now,
         "Volume candle terakhir": vol_last_raw,
         "Rata-rata volume 20 candle": vol_avg,
-        "Rata-rata volume 3 candle": vol_last3_raw,
+        "Rata-rata volume 3 candle": vol_last_3_raw,
         "Volume x 20 candle": vol_ratio,
         "Volume 3 candle x baseline": vol_last3_ratio,
         "Status volume": volume_status,
@@ -595,7 +595,7 @@ if "scalp_results" in st.session_state:
 
 st.divider()
 st.caption(
-    "GOLDEN SMART MONEY AI • Scalping v1.4.1 Diagnostic & Data Recovery. Risiko default 2% = Rp200.000 dari modal Rp10 juta. "
+    "GOLDEN SMART MONEY AI • Scalping v1.4.2 Bugfix. Risiko default 2% = Rp200.000 dari modal Rp10 juta. "
     "Lot dibatasi risiko dan modal. Estimasi risiko belum memasukkan biaya broker dan slippage aktual."
 )
 
