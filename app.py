@@ -130,61 +130,115 @@ def normalize_validation_file(frame):
     return frame[["ticker", "kode", "last_data"]].reset_index(drop=True)
 
 def extract_symbol_frame(data, ticker):
-    if data is None or data.empty:
+    """Normalisasi hasil yfinance untuk kolom flat maupun MultiIndex."""
+    if data is None or getattr(data, "empty", True):
         return pd.DataFrame()
+    out = None
     if isinstance(data.columns, pd.MultiIndex):
-        # yfinance biasanya mengembalikan (Price, Ticker)
-        if ticker in data.columns.get_level_values(-1):
-            out = data.xs(ticker, axis=1, level=-1, drop_level=True)
-        elif ticker in data.columns.get_level_values(0):
-            out = data.xs(ticker, axis=1, level=0, drop_level=True)
-        else:
-            return pd.DataFrame()
+        for level in range(data.columns.nlevels):
+            try:
+                if ticker in data.columns.get_level_values(level):
+                    out = data.xs(ticker, axis=1, level=level, drop_level=True)
+                    break
+            except Exception:
+                pass
+        if out is None:
+            # Fallback: cocokkan simbol pada representasi label kolom.
+            matches = [c for c in data.columns if ticker in tuple(map(str, c))]
+            if matches:
+                out = data.loc[:, matches].copy()
+                out.columns = [str(c[0] if str(c[0]) not in ("Open","High","Low","Close","Volume") else c[-1]) for c in matches]
     else:
         out = data.copy()
+    if out is None or getattr(out, "empty", True):
+        return pd.DataFrame()
+    # Hilangkan level kolom yang tersisa dan samakan kapitalisasi nama.
+    if isinstance(out.columns, pd.MultiIndex):
+        out.columns = [next((str(v) for v in col if str(v) in ("Open","High","Low","Close","Volume")), str(col[-1])) for col in out.columns]
+    out.columns = [str(c).strip().title() for c in out.columns]
     required = ["Open", "High", "Low", "Close", "Volume"]
     if not all(c in out.columns for c in required):
         return pd.DataFrame()
-    return out[required].dropna(subset=["Close"])
+    out = out[required].copy()
+    for col in required:
+        out[col] = pd.to_numeric(out[col], errors="coerce")
+    return out.dropna(subset=["Close"]).sort_index()
 
-@st.cache_data(ttl=300, show_spinner=False)
+
+@st.cache_data(ttl=240, show_spinner=False)
 def download_daily(tickers):
-    result = {}
-    # Batch agar tidak membuat ratusan koneksi terpisah
-    for start in range(0, len(tickers), 40):
-        batch = tickers[start:start+40]
+    """Batch kecil + fallback per ticker; kembalikan data dan log diagnostik."""
+    result, diagnostics = {}, []
+    for start in range(0, len(tickers), 10):
+        batch = list(tickers[start:start+10])
+        batch_data = None
+        batch_error = ""
         try:
-            data = yf.download(
+            batch_data = yf.download(
                 tickers=batch, period="3mo", interval="1d",
                 auto_adjust=True, group_by="ticker", progress=False,
-                threads=True, timeout=25
+                threads=False, timeout=20
             )
-            for ticker in batch:
-                frame = extract_symbol_frame(data, ticker)
+        except Exception as exc:
+            batch_error = f"Batch error: {type(exc).__name__}: {exc}"
+        missing = []
+        for ticker in batch:
+            frame = extract_symbol_frame(batch_data, ticker)
+            if len(frame) >= 30:
+                result[ticker] = frame
+                diagnostics.append({"Tahap":"Harian","Ticker":ticker,"Status":"OK","Baris":len(frame),"Detail":"Batch download"})
+            else:
+                missing.append(ticker)
+        # Fallback individual untuk simbol yang hilang/gagal pada batch.
+        for ticker in missing:
+            try:
+                hist = yf.Ticker(ticker).history(period="3mo", interval="1d", auto_adjust=True, timeout=20)
+                frame = extract_symbol_frame(hist, ticker)
                 if len(frame) >= 30:
                     result[ticker] = frame
-        except Exception:
-            continue
-    return result
+                    diagnostics.append({"Tahap":"Harian","Ticker":ticker,"Status":"OK-RETRY","Baris":len(frame),"Detail":"Fallback per ticker"})
+                else:
+                    diagnostics.append({"Tahap":"Harian","Ticker":ticker,"Status":"DATA KURANG/KOSONG","Baris":len(frame),"Detail":batch_error or "Riwayat harian kurang dari 30 baris"})
+            except Exception as exc:
+                diagnostics.append({"Tahap":"Harian","Ticker":ticker,"Status":"GAGAL","Baris":0,"Detail":f"{type(exc).__name__}: {exc}"[:240]})
+    return result, diagnostics
 
-@st.cache_data(ttl=90, show_spinner=False)
+
+@st.cache_data(ttl=75, show_spinner=False)
 def download_intraday(tickers, interval):
-    result = {}
-    for start in range(0, len(tickers), 20):
-        batch = tickers[start:start+20]
+    """Unduh intraday dalam batch kecil, lalu retry ticker yang gagal secara individual."""
+    result, diagnostics = {}, []
+    for start in range(0, len(tickers), 5):
+        batch = list(tickers[start:start+5])
+        batch_data, batch_error = None, ""
         try:
-            data = yf.download(
+            batch_data = yf.download(
                 tickers=batch, period="5d", interval=interval,
                 auto_adjust=True, group_by="ticker", progress=False,
-                threads=True, timeout=25, prepost=False
+                threads=False, timeout=20, prepost=False
             )
-            for ticker in batch:
-                frame = extract_symbol_frame(data, ticker)
+        except Exception as exc:
+            batch_error = f"Batch error: {type(exc).__name__}: {exc}"
+        missing = []
+        for ticker in batch:
+            frame = extract_symbol_frame(batch_data, ticker)
+            if len(frame) >= 25:
+                result[ticker] = frame
+                diagnostics.append({"Tahap":"Intraday","Ticker":ticker,"Status":"OK","Baris":len(frame),"Detail":"Batch download"})
+            else:
+                missing.append(ticker)
+        for ticker in missing:
+            try:
+                hist = yf.Ticker(ticker).history(period="5d", interval=interval, auto_adjust=True, prepost=False, timeout=20)
+                frame = extract_symbol_frame(hist, ticker)
                 if len(frame) >= 25:
                     result[ticker] = frame
-        except Exception:
-            continue
-    return result
+                    diagnostics.append({"Tahap":"Intraday","Ticker":ticker,"Status":"OK-RETRY","Baris":len(frame),"Detail":"Fallback per ticker"})
+                else:
+                    diagnostics.append({"Tahap":"Intraday","Ticker":ticker,"Status":"DATA KURANG/KOSONG","Baris":len(frame),"Detail":batch_error or f"Intraday kurang dari 25 candle; cek dukungan interval {interval}"})
+            except Exception as exc:
+                diagnostics.append({"Tahap":"Intraday","Ticker":ticker,"Status":"GAGAL","Baris":0,"Detail":f"{type(exc).__name__}: {exc}"[:240]})
+    return result, diagnostics
 
 def daily_quality(frame):
     close, vol = frame["Close"], frame["Volume"]
@@ -387,55 +441,95 @@ if scan:
     if universe.empty:
         st.error("Universe kosong. Upload file validasi atau letakkan universe_validasi_scalping.csv di repository.")
     else:
-        tickers = universe["ticker"].dropna().unique().tolist()
+        tickers = universe["ticker"].dropna().astype(str).unique().tolist()
         progress = st.progress(0)
         status = st.empty()
-        status.write(f"Mengambil data harian untuk {len(tickers)} ticker...")
-        daily_map = download_daily(tuple(tickers))
+        st.subheader("🔎 Diagnostik proses pemindaian")
+        d1, d2, d3, d4 = st.columns(4)
+        d1.metric("Ticker universe", len(tickers))
+        status.write(f"1/3 • Mengambil data harian untuk {len(tickers)} ticker...")
+        daily_map, daily_diag = download_daily(tuple(tickers))
+        d2.metric("Data harian berhasil", len(daily_map))
         daily_rows = []
+        daily_quality_errors = []
         for ticker, frame in daily_map.items():
             try:
                 info = daily_quality(frame)
                 info["ticker"] = ticker
                 daily_rows.append(info)
-            except Exception:
-                continue
+            except Exception as exc:
+                daily_quality_errors.append({"Tahap":"Kualitas harian","Ticker":ticker,"Status":"GAGAL ANALISIS","Baris":len(frame),"Detail":f"{type(exc).__name__}: {exc}"[:240]})
         daily_df = pd.DataFrame(daily_rows)
+        diag_all = list(daily_diag) + daily_quality_errors
+
         if daily_df.empty:
+            d3.metric("Lolos likuiditas", 0)
+            d4.metric("Intraday berhasil", 0)
             progress.empty()
             status.empty()
-            st.error("Tidak ada data harian yang berhasil diambil. Coba ulangi beberapa menit lagi.")
+            st.error("Tidak ada data harian yang valid. Periksa log diagnostik di bawah; masalah terjadi sebelum filter intraday.")
         else:
-            daily_df = daily_df[daily_df["avg_turnover"] >= min_turnover]
-            daily_df = daily_df.sort_values(["daily_trend", "avg_turnover"], ascending=[False, False])
-            shortlist = daily_df.head(shortlist_size)["ticker"].tolist()
-            progress.progress(0.55)
-            status.write(f"Mengambil data intraday {interval_choice} untuk {len(shortlist)} kandidat...")
-            interval = "5m" if interval_choice.startswith("5") else "15m"
-            intra_map = download_intraday(tuple(shortlist), interval)
-            results = []
-            daily_lookup = daily_df.set_index("ticker").to_dict("index")
-            for i, ticker in enumerate(shortlist):
-                frame = intra_map.get(ticker)
-                if frame is not None and not frame.empty:
-                    try:
-                        row = analyze_intraday(ticker, frame, daily_lookup[ticker], capital, risk_pct, interval, market_open_now, min_turnover)
-                        if row:
-                            row["Interval"] = interval
-                            results.append(row)
-                    except Exception:
-                        pass
-                progress.progress(0.55 + 0.45 * ((i+1)/max(1, len(shortlist))))
-            progress.empty()
-            status.empty()
-            if results:
-                out = pd.DataFrame(results).sort_values(["Skor", "Avg nilai transaksi 20D (Rp)"], ascending=[False, False])
-                st.session_state["scalp_results"] = out
-                st.session_state["scan_time"] = datetime.now(JAKARTA).strftime("%Y-%m-%d %H:%M:%S WIB")
-                st.session_state["scan_interval"] = interval
-                st.success(f"Pemindaian selesai: {len(out)} saham mendapat data intraday dari {len(shortlist)} kandidat shortlist.")
+            daily_before_filter = len(daily_df)
+            daily_df = daily_df[daily_df["avg_turnover"] >= min_turnover].copy()
+            d3.metric("Lolos likuiditas", len(daily_df))
+            if daily_df.empty:
+                d4.metric("Intraday berhasil", 0)
+                progress.empty()
+                status.empty()
+                st.warning(f"Ada {daily_before_filter} ticker dengan data harian, tetapi tidak ada yang mencapai batas likuiditas Rp{min_turnover:,.0f}. Turunkan batas hanya jika memang sesuai strategi; jangan dipaksa.")
             else:
-                st.warning("Tidak ada data intraday yang berhasil diproses. Ini bukan berarti saham tidak aktif; Yahoo mungkin tidak menyediakan candle intraday untuk ticker tersebut.")
+                daily_df = daily_df.sort_values(["daily_trend", "avg_turnover"], ascending=[False, False])
+                shortlist = daily_df.head(shortlist_size)["ticker"].tolist()
+                progress.progress(0.45)
+                interval = "5m" if interval_choice.startswith("5") else "15m"
+                status.write(f"2/3 • Mengambil data intraday {interval_choice} untuk {len(shortlist)} kandidat...")
+                intra_map, intra_diag = download_intraday(tuple(shortlist), interval)
+                diag_all.extend(intra_diag)
+                d4.metric("Intraday berhasil", len(intra_map))
+                results, analysis_diag = [], []
+                daily_lookup = daily_df.set_index("ticker").to_dict("index")
+                now_check = datetime.now(JAKARTA)
+                for i, ticker in enumerate(shortlist):
+                    frame = intra_map.get(ticker)
+                    if frame is None or frame.empty:
+                        analysis_diag.append({"Tahap":"Analisis intraday","Ticker":ticker,"Status":"TIDAK ADA DATA","Baris":0,"Detail":"Unduhan intraday tidak menghasilkan candle"})
+                    else:
+                        try:
+                            x, last_ts, age = completed_intraday_frame(frame, interval, now_check)
+                            if len(x) < 25:
+                                analysis_diag.append({"Tahap":"Analisis intraday","Ticker":ticker,"Status":"CANDLE KURANG","Baris":len(x),"Detail":"Minimal 25 candle selesai diperlukan"})
+                            else:
+                                row = analyze_intraday(ticker, frame, daily_lookup[ticker], capital, risk_pct, interval, market_open_now, min_turnover)
+                                if row:
+                                    row["Interval"] = interval
+                                    results.append(row)
+                                    analysis_diag.append({"Tahap":"Analisis intraday","Ticker":ticker,"Status":"DIPROSES","Baris":len(x),"Detail":row.get("Catatan","")[:240]})
+                                else:
+                                    analysis_diag.append({"Tahap":"Analisis intraday","Ticker":ticker,"Status":"DITOLAK","Baris":len(x),"Detail":"Candle terakhir belum selesai atau data tidak cukup"})
+                        except Exception as exc:
+                            analysis_diag.append({"Tahap":"Analisis intraday","Ticker":ticker,"Status":"GAGAL ANALISIS","Baris":len(frame),"Detail":f"{type(exc).__name__}: {exc}"[:240]})
+                    progress.progress(0.45 + 0.55 * ((i+1)/max(1, len(shortlist))))
+                diag_all.extend(analysis_diag)
+                progress.empty()
+                status.empty()
+                if results:
+                    out = pd.DataFrame(results).sort_values(["Skor", "Avg nilai transaksi 20D (Rp)"], ascending=[False, False])
+                    st.session_state["scalp_results"] = out
+                    st.session_state["scan_time"] = datetime.now(JAKARTA).strftime("%Y-%m-%d %H:%M:%S WIB")
+                    st.session_state["scan_interval"] = interval
+                    st.success(f"Pemindaian selesai: {len(out)} saham diproses dari {len(shortlist)} kandidat shortlist.")
+                else:
+                    st.warning("Data intraday belum menghasilkan kandidat yang dapat dianalisis. Lihat log diagnostik untuk membedakan ticker kosong, candle kurang, data usang, atau error Yahoo.")
+        if diag_all:
+            diag_df = pd.DataFrame(diag_all)
+            st.markdown("#### Log diagnostik per ticker")
+            st.dataframe(diag_df, use_container_width=True, hide_index=True)
+            st.download_button(
+                "⬇️ Download log diagnostik CSV",
+                diag_df.to_csv(index=False).encode("utf-8-sig"),
+                file_name="golden_smart_money_diagnostic.csv",
+                mime="text/csv"
+            )
 
 if "scalp_results" in st.session_state:
     df = st.session_state["scalp_results"].copy()
@@ -501,7 +595,7 @@ if "scalp_results" in st.session_state:
 
 st.divider()
 st.caption(
-    "GOLDEN SMART MONEY AI • Scalping v1.4 Simple & Accurate. Risiko default 2% = Rp200.000 dari modal Rp10 juta. "
+    "GOLDEN SMART MONEY AI • Scalping v1.4.1 Diagnostic & Data Recovery. Risiko default 2% = Rp200.000 dari modal Rp10 juta. "
     "Lot dibatasi risiko dan modal. Estimasi risiko belum memasukkan biaya broker dan slippage aktual."
 )
 
