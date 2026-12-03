@@ -26,9 +26,8 @@ st.warning(
 
 DEFAULT_CAPITAL = 10_000_000
 DEFAULT_RISK = 2.0
-DEFAULT_POSITIONS = 2
 JAKARTA = ZoneInfo("Asia/Jakarta")
-ESTIMATED_ROUNDTRIP_COST_PCT = 0.30  # estimasi buffer biaya + slippage; sesuaikan dengan broker
+# Freshness otomatis: 10 menit untuk 5m, 20 menit untuk 15m.
 
 def idx_tick(price):
     if price < 200: return 1
@@ -205,9 +204,9 @@ def daily_quality(frame):
         "daily_date": str(frame.index[-1])[:10]
     }
 
-def analyze_intraday(ticker, frame, daily_info, capital, risk_pct, max_positions,
-                     fee_pct=ESTIMATED_ROUNDTRIP_COST_PCT, interval="5m", market_open=False,
-                     max_candle_age=18, min_turnover=1_000_000_000):
+def analyze_intraday(ticker, frame, daily_info, capital, risk_pct,
+                     interval="5m", market_open=False,
+                     min_turnover=1_000_000_000):
     now = datetime.now(JAKARTA)
     x, last_candle_ts, age_minutes = completed_intraday_frame(frame, interval, now)
     if len(x) < 25 or last_candle_ts is None:
@@ -254,7 +253,9 @@ def analyze_intraday(ticker, frame, daily_info, capital, risk_pct, max_positions
 
     avg_turnover = daily_info["avg_turnover"]
     liquidity_ok = avg_turnover >= min_turnover
-    candle_fresh = age_minutes is not None and age_minutes <= max_candle_age
+    # Batas kesegaran otomatis: 10 menit untuk timeframe 5m, 20 menit untuk 15m.
+    freshness_limit = 10 if interval == "5m" else 20
+    candle_fresh = age_minutes is not None and age_minutes <= freshness_limit
     distance_vwap = abs(price / vwap_now - 1) * 100 if vwap_now and np.isfinite(vwap_now) else 99
 
     score = 0
@@ -286,12 +287,11 @@ def analyze_intraday(ticker, frame, daily_info, capital, risk_pct, max_positions
     tp3 = round_tick(entry_px + 3 * risk_per_share, "up")
 
     risk_cash = capital * risk_pct / 100
-    cash_per_position = capital / max_positions
-    risk_cost_per_share = risk_per_share + entry_px * fee_pct / 100
-    lot_by_risk = int(risk_cash / (risk_cost_per_share * 100)) if risk_cost_per_share > 0 else 0
-    lot_by_cash = int(cash_per_position / (entry_px * 100)) if entry_px > 0 else 0
+    # Lot dibatasi oleh risiko dan total modal. Biaya broker aktual dicatat terpisah.
+    lot_by_risk = int(risk_cash / (risk_per_share * 100)) if risk_per_share > 0 else 0
+    lot_by_cash = int(capital / (entry_px * 100)) if entry_px > 0 else 0
     lots = max(0, min(lot_by_risk, lot_by_cash))
-    estimated_risk = lots * 100 * risk_cost_per_share
+    estimated_risk = lots * 100 * risk_per_share
     estimated_value = lots * 100 * entry_px
 
     warnings = []
@@ -344,16 +344,12 @@ with st.sidebar:
     st.header("⚙️ Pengaturan Scalping")
     capital = st.number_input("Modal trading (Rp)", min_value=1_000_000, value=DEFAULT_CAPITAL, step=500_000, format="%d")
     risk_pct = st.slider("Risiko per transaksi (%)", 0.5, 2.0, DEFAULT_RISK, 0.25)
-    max_positions = st.selectbox("Maksimal posisi bersamaan", [1, 2, 3], index=1)
-    active_positions = st.number_input("Posisi yang sedang terbuka", min_value=0, max_value=3, value=0, step=1)
-    fee_pct = st.number_input("Buffer biaya + slippage estimasi (%)", min_value=0.0, max_value=2.0, value=0.30, step=0.05)
-    max_candle_age = st.selectbox("Maksimal umur candle (menit)", [10, 18, 25, 35], index=1)
     min_turnover = st.number_input("Minimal rata-rata nilai transaksi 20D (Rp)", min_value=0, value=1_000_000_000, step=500_000_000, format="%d")
-    shortlist_size = st.selectbox("Maksimal saham diperiksa intraday", [10, 20, 30, 40, 50], index=2)
-    interval_choice = st.selectbox("Timeframe intraday", ["5 menit (utama)", "15 menit (alternatif)"], index=0)
+    shortlist_size = st.selectbox("Maksimal saham diperiksa", [10, 20, 30, 40, 50], index=2)
+    interval_choice = st.selectbox("Timeframe", ["5 menit (utama)", "15 menit (alternatif)"], index=0)
     uploaded = st.file_uploader("Upload CSV hasil validasi Yahoo", type=["csv"])
     scan = st.button("🚀 SCAN SCALPING", type="primary", use_container_width=True)
-    st.caption("Data intraday Yahoo bukan feed broker real-time. Verifikasi harga di aplikasi sekuritas.")
+    st.caption("Kesegaran candle diperiksa otomatis. Data Yahoo bukan feed broker real-time; verifikasi harga dan antrean di aplikasi sekuritas.")
 
 # Load the user's validated universe file from the same repository if present.
 try:
@@ -373,11 +369,10 @@ except Exception as exc:
 
 market_open_now, market_label = market_status_now()
 st.subheader("Konfigurasi dan sumber data")
-c1, c2, c3, c4 = st.columns(4)
+c1, c2, c3 = st.columns(3)
 c1.metric("Ticker tersedia", f"{len(universe):,}")
 c2.metric("Modal", f"Rp{capital:,.0f}")
-c3.metric("Risiko per transaksi", f"Rp{capital*risk_pct/100:,.0f}")
-c4.metric("Batas risiko 2 posisi", f"Rp{capital*risk_pct/100*max_positions:,.0f}")
+c3.metric("Risiko maksimum per transaksi", f"Rp{capital*risk_pct/100:,.0f}")
 st.caption(f"Sumber universe: {source_label}. Ticker hanya berasal dari baris berstatus TERSEDIA pada file validasi.")
 if market_open_now:
     st.success(f"Status waktu lokal: {market_label} • {datetime.now(JAKARTA).strftime('%d-%m-%Y %H:%M:%S WIB')}")
@@ -424,12 +419,9 @@ if scan:
                 frame = intra_map.get(ticker)
                 if frame is not None and not frame.empty:
                     try:
-                        row = analyze_intraday(ticker, frame, daily_lookup[ticker], capital, risk_pct, max_positions, fee_pct, interval, market_open_now, max_candle_age, min_turnover)
+                        row = analyze_intraday(ticker, frame, daily_lookup[ticker], capital, risk_pct, interval, market_open_now, min_turnover)
                         if row:
                             row["Interval"] = interval
-                            if int(active_positions) >= int(max_positions) and row["Sinyal"] == "BUY CANDIDATE":
-                                row["Sinyal"] = "WATCH / WAIT"
-                                row["Catatan"] = (row["Catatan"] + "; " if row["Catatan"] else "") + "Slot posisi sudah penuh"
                             results.append(row)
                     except Exception:
                         pass
@@ -454,18 +446,14 @@ if "scalp_results" in st.session_state:
     a.metric("BUY Candidate", len(candidates))
     b.metric("Watch / Wait", int((df["Sinyal"] == "WATCH / WAIT").sum()))
     c.metric("No Trade", int((df["Sinyal"] == "NO TRADE").sum()))
-    free_slots = max(0, int(max_positions) - int(active_positions))
-    st.metric("Slot posisi tersedia", f"{free_slots} dari {max_positions}")
     top5 = df.sort_values(["Skor", "Avg nilai transaksi 20D (Rp)"], ascending=[False, False]).head(5)
     st.markdown("#### ⭐ Top 5 kandidat hasil ranking")
     st.dataframe(
         top5[["Kode", "Harga entry indikatif", "Sinyal", "Skor", "RSI intraday",
-              "Volume x 20 candle", "Status volume", "Volume 3 candle x baseline", "Waktu candle terakhir", "Umur data (menit)", "Stop loss", "TP1 (1R)", "TP2 (2R)", "TP3 (3R)",
+              "Volume x 20 candle", "Status volume", "Volume 3 candle x baseline", "Waktu candle terakhir", "Stop loss", "TP1 (1R)", "TP2 (2R)", "TP3 (3R)",
               "Lot estimasi", "Risiko estimasi (Rp)", "Catatan"]],
         use_container_width=True, hide_index=True
     )
-    if free_slots <= 0:
-        st.warning("Slot posisi sudah penuh. Jangan membuka posisi baru sebelum salah satu posisi ditutup.")
     st.dataframe(
         df,
         use_container_width=True,
@@ -473,7 +461,6 @@ if "scalp_results" in st.session_state:
         column_config={
             "Harga entry indikatif": st.column_config.NumberColumn(format="Rp %.2f"),
             "Jarak VWAP (%)": st.column_config.NumberColumn(format="%.2f%%"),
-            "Umur data (menit)": st.column_config.NumberColumn(format="%.1f"),
             "VWAP": st.column_config.NumberColumn(format="Rp %.2f"),
             "Stop loss": st.column_config.NumberColumn(format="Rp %.2f"),
             "TP1 (1R)": st.column_config.NumberColumn(format="Rp %.2f"),
@@ -493,7 +480,7 @@ if "scalp_results" in st.session_state:
         mime="text/csv"
     )
     st.subheader("📋 Rencana transaksi kandidat")
-    st.caption("BUY CANDIDATE hanya aktif saat hari kerja dan jam sesi yang dikonfigurasi, candle segar, likuiditas lolos, serta trigger teknikal lengkap. Hari libur bursa belum otomatis dikenali.")
+    st.caption("BUY CANDIDATE hanya aktif saat sesi terdeteksi, data intraday lolos pemeriksaan kesegaran otomatis, likuiditas dan volume valid, serta trigger teknikal lengkap. Kalender libur BEI belum terhubung.")
     selectable = df[df["Sinyal"].isin(["BUY CANDIDATE", "WATCH / WAIT"])]
     if not selectable.empty:
         choice = st.selectbox("Pilih saham", selectable["Kode"].tolist())
@@ -504,8 +491,6 @@ if "scalp_results" in st.session_state:
         k3.metric("TP1 (1R)", f"Rp{row['TP1 (1R)']:,.0f}")
         k4.metric("TP2 (2R)", f"Rp{row['TP2 (2R)']:,.0f}")
         k5.metric("TP3 (3R)", f"Rp{row['TP3 (3R)']:,.0f}")
-        if row["Sinyal"] == "BUY CANDIDATE" and free_slots <= 0:
-            st.warning("Setup teknikal lolos, tetapi slot posisi penuh. Status tindakan: WAIT.")
         st.write(
             f"**Estimasi {int(row['Lot estimasi']):,} lot** • Nilai posisi Rp{row['Nilai posisi (Rp)']:,.0f} "
             f"• Risiko terukur Rp{row['Risiko estimasi (Rp)']:,.0f}"
@@ -516,13 +501,13 @@ if "scalp_results" in st.session_state:
 
 st.divider()
 st.caption(
-    "GOLDEN SMART MONEY AI • Scalping v1.3.1 Volume Data Integrity. Risiko default 2% = Rp200.000 dari modal Rp10 juta. "
-    "Lot dibatasi risiko, alokasi modal, dan buffer biaya/slippage estimasi; angka aktual bergantung broker dan eksekusi."
+    "GOLDEN SMART MONEY AI • Scalping v1.4 Simple & Accurate. Risiko default 2% = Rp200.000 dari modal Rp10 juta. "
+    "Lot dibatasi risiko dan modal. Estimasi risiko belum memasukkan biaya broker dan slippage aktual."
 )
 
 st.divider()
 st.subheader("📒 Trading Journal")
-st.caption("Unduh template untuk mencatat transaksi aktual. Isi harga dan biaya berdasarkan konfirmasi broker; aplikasi tidak mengirim order.")
+st.caption("Unduh template untuk mencatat transaksi aktual. Isi biaya aktual berdasarkan konfirmasi broker; aplikasi tidak mengirim order.")
 journal_template = pd.DataFrame(columns=[
     "Tanggal", "Kode", "Arah", "Entry aktual", "Exit aktual", "Lot",
     "Stop loss rencana", "TP rencana", "Biaya broker", "P/L bersih", "Catatan"
