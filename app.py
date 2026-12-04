@@ -285,19 +285,25 @@ def analyze_intraday(ticker, frame, daily_info, capital, risk_pct,
     vol_last_raw = safe_float(volume.iloc[-1])
     vol_avg_raw = safe_float(volume.iloc[-21:-1].mean())
     vol_last_3_raw = safe_float(volume.tail(3).mean())
-    if not np.isfinite(vol_last_raw) or not np.isfinite(vol_avg_raw) or not np.isfinite(vol_last_3_raw):
+    # Validasi memakai aktivitas 3 candle selesai; candle terakhir tunggal
+    # dapat bernilai nol pada feed Yahoo meski dua candle sebelumnya aktif.
+    recent3_sum = safe_float(volume.tail(3).clip(lower=0).sum(), 0.0)
+    if (not np.isfinite(vol_last_raw) or not np.isfinite(vol_avg_raw)
+            or not np.isfinite(vol_last_3_raw) or (volume < 0).any()):
         volume_status = "DATA VOLUME INVALID"
-    elif vol_last_raw < 0 or vol_avg_raw < 0 or vol_last_3_raw < 0:
-        volume_status = "DATA VOLUME INVALID"
-    elif vol_last_raw == 0:
-        volume_status = "VOLUME ZERO"
     elif vol_avg_raw <= 0:
         volume_status = "BASELINE VOLUME INVALID"
+    elif recent3_sum <= 0:
+        volume_status = "VOLUME ZERO (3 CANDLE)"
+    elif vol_last_raw == 0:
+        volume_status = "VOLUME VALID (3 CANDLE; CANDLE TERAKHIR 0)"
     else:
         volume_status = "VOLUME VALID"
     vol_avg = vol_avg_raw if np.isfinite(vol_avg_raw) and vol_avg_raw > 0 else 0.0
-    vol_ratio = (vol_last_raw / vol_avg) if vol_avg > 0 and np.isfinite(vol_last_raw) else np.nan
+    vol_last_ratio = (vol_last_raw / vol_avg) if vol_avg > 0 and np.isfinite(vol_last_raw) else np.nan
     vol_last3_ratio = (vol_last_3_raw / vol_avg) if vol_avg > 0 and np.isfinite(vol_last_3_raw) else np.nan
+    # Gunakan rata-rata 3 candle terakhir untuk mengurangi noise satu candle.
+    vol_ratio = vol_last3_ratio
     atr_now = safe_float(atr(x, 14).iloc[-1], price * 0.005)
     support = safe_float(low.tail(8).min(), price * 0.98)
     ema9_now, ema20_now = safe_float(ema9.iloc[-1]), safe_float(ema20.iloc[-1])
@@ -341,17 +347,20 @@ def analyze_intraday(ticker, frame, daily_info, capital, risk_pct,
     today_turnover_ok = today_turnover >= min_turnover
     buy_turnover_ok = today_turnover >= buy_turnover
     if today_turnover < min_turnover:
-        turnover_tier = "DI BAWAH MINIMUM (<Rp5M)"
+        turnover_tier = "DI BAWAH Rp5M"
     elif today_turnover < buy_turnover:
-        turnover_tier = "WATCH (Rp5–10M)"
+        turnover_tier = "WATCH Rp5–10M"
     else:
-        turnover_tier = "PRIORITAS (≥Rp10M)"
+        turnover_tier = "PRIORITAS ≥Rp10M"
     # Proxy akumulasi diperketat: CLV positif, mayoritas volume pada candle naik,
     # dan OBV proxy meningkat. Ini bukan identifikasi broker/institusi.
     accumulation_ok = accumulation_pressure >= 0.15 and up_volume_ratio >= 0.55 and obv_rising
+    accumulation_early = accumulation_pressure >= 0.05 and up_volume_ratio >= 0.50 and obv_rising
     distribution_ok = accumulation_pressure <= -0.10 and up_volume_ratio <= 0.45 and not obv_rising
     if accumulation_ok:
-        accumulation_status = "Tekanan beli terindikasi (OHLCV)"
+        accumulation_status = "Tekanan beli kuat terindikasi (OHLCV)"
+    elif accumulation_early:
+        accumulation_status = "Akumulasi awal terindikasi (OHLCV)"
     elif distribution_ok:
         accumulation_status = "Tekanan jual terindikasi (OHLCV)"
     else:
@@ -384,7 +393,7 @@ def analyze_intraday(ticker, frame, daily_info, capital, risk_pct,
     sell_exit_raw = (price < vwap_now and ema9_now < ema20_now and not macd_bull
                      and (distribution_ok or accumulation_pressure < -0.05))
     # Volume nol/invalid membatalkan seluruh sinyal; SELL bukan sinyal short.
-    sell_exit = bool(is_owned and market_open and candle_fresh and volume_status == "VOLUME VALID" and sell_exit_raw)
+    sell_exit = bool(is_owned and market_open and candle_fresh and volume_status.startswith("VOLUME VALID") and sell_exit_raw)
     atr_stop = price - 1.2 * atr_now if atr_now > 0 else price * 0.99
     support_stop = support * 0.998
     stop = max(atr_stop, support_stop)
@@ -414,9 +423,9 @@ def analyze_intraday(ticker, frame, daily_info, capital, risk_pct,
     if not today_turnover_ok: warnings.append("Turnover hari ini belum mencapai Rp5 miliar")
     elif not buy_turnover_ok: warnings.append("Turnover Rp5–10 miliar: hanya WATCH, belum memenuhi prioritas BUY Rp10 miliar")
     if not accumulation_ok: warnings.append("Proxy akumulasi belum kuat: CLV ≥0,15 + volume candle naik ≥55% + OBV meningkat belum terpenuhi")
-    if volume_status != "VOLUME VALID": warnings.append(volume_status)
+    if not volume_status.startswith("VOLUME VALID"): warnings.append(volume_status)
     if sell_exit_raw and not is_owned: warnings.append("Tekanan jual terindikasi, tetapi ticker belum dicatat sebagai posisi dimiliki; bukan sinyal SELL")
-    elif vol_ratio < 1.2: warnings.append(f"Volume belum konfirmasi ({vol_ratio:.2f}x < 1,20x)")
+    elif not np.isfinite(vol_ratio) or vol_ratio < 1.0: warnings.append(f"Rata-rata volume 3 candle belum kuat ({vol_ratio:.2f}x < 1,00x)" if np.isfinite(vol_ratio) else "Rasio volume 3 candle tidak tersedia")
     if stop_pct > 2.5: warnings.append("Jarak SL >2,5%: kurang ideal untuk scalping")
     if rsi_now > 70: warnings.append("RSI terlalu panas")
     if distance_vwap > 1.0: warnings.append("Harga terlalu jauh dari VWAP")
@@ -424,22 +433,47 @@ def analyze_intraday(ticker, frame, daily_info, capital, risk_pct,
     if lots == 0: warnings.append("Lot 0: dana/risiko tidak mencukupi")
     if sell_exit: warnings.append("Tekanan turun terkonfirmasi: evaluasi exit posisi; bukan sinyal short")
 
-    # BUY hanya jika semua pengaman terpenuhi.
-    buy_ok = (market_open and candle_fresh and liquidity_ok and buy_turnover_ok and accumulation_ok and entry_ok and
-              volume_status == "VOLUME VALID" and np.isfinite(vol_ratio) and vol_ratio >= 1.2 and
-              stop_pct <= 2.5 and lots > 0 and risk_per_share > 0 and score >= 75)
-    if volume_status != "VOLUME VALID" or not candle_fresh or not market_open:
+    # BUY: konfirmasi lengkap; EARLY BUY: setup awal yang layak dipantau,
+    # tetap mensyaratkan turnover >=Rp5 miliar, data segar, dan aktivitas volume valid.
+    volume_window_ok = (volume_status.startswith("VOLUME VALID")
+                        and np.isfinite(vol_ratio) and vol_ratio >= 1.0)
+    early_trigger = (
+        above_vwap and distance_vwap <= 1.2 and price > ema9_now > ema20_now
+        and 48 <= rsi_now <= 68 and (macd_bull or macd_rising)
+    )
+    buy_ok = (
+        market_open and candle_fresh and liquidity_ok and buy_turnover_ok
+        and accumulation_ok and entry_ok and volume_window_ok
+        and vol_ratio >= 1.2 and stop_pct <= 2.5 and lots > 0
+        and risk_per_share > 0 and score >= 75
+    )
+    early_buy_ok = (
+        market_open and candle_fresh and today_turnover_ok and not buy_ok
+        and accumulation_early and early_trigger and volume_window_ok
+        and stop_pct <= 2.5 and lots > 0 and risk_per_share > 0
+        and score >= 65
+    )
+    if not volume_status.startswith("VOLUME VALID") or not candle_fresh or not market_open:
         signal = "NO TRADE"
     elif sell_exit:
         signal = "SELL / EXIT"
     elif buy_ok:
         signal = "BUY"
+    elif early_buy_ok:
+        signal = "EARLY BUY"
     elif today_turnover < min_turnover:
         signal = "NO TRADE"
-    elif score >= 50 and (above_vwap or intraday_up):
+    elif score >= 45 and (above_vwap or intraday_up):
         signal = "WATCH / WAIT"
     else:
         signal = "NO TRADE"
+
+    # EARLY BUY memakai setengah ukuran lot normal untuk mengurangi risiko
+    # sebelum konfirmasi penuh; BUY memakai sizing risiko standar.
+    if signal == "EARLY BUY":
+        lots = max(1, lots // 2)
+        estimated_risk = lots * 100 * risk_per_share
+        estimated_value = lots * 100 * entry_px
 
     return {
         "Kode": ticker.replace(".JK", ""), "Harga entry indikatif": entry_px,
@@ -450,7 +484,8 @@ def analyze_intraday(ticker, frame, daily_info, capital, risk_pct,
         "Volume candle terakhir": vol_last_raw,
         "Rata-rata volume 20 candle": vol_avg,
         "Rata-rata volume 3 candle": vol_last_3_raw,
-        "Volume x 20 candle": vol_ratio,
+        "Volume x 20 candle (avg 3 candle)": vol_ratio,
+        "Volume candle terakhir x baseline": vol_last_ratio,
         "Volume 3 candle x baseline": vol_last3_ratio,
         "Status volume": volume_status,
         "Avg nilai transaksi 20D (Rp)": avg_turnover,
@@ -460,6 +495,8 @@ def analyze_intraday(ticker, frame, daily_info, capital, risk_pct,
         "Kategori turnover": turnover_tier,
         "Turnover prioritas BUY lolos": "Ya" if buy_turnover_ok else "Tidak",
         "Status akumulasi": accumulation_status,
+        "Proxy akumulasi awal lolos": "Ya" if accumulation_early else "Tidak",
+        "Proxy akumulasi kuat lolos": "Ya" if accumulation_ok else "Tidak",
         "Tekanan akumulasi (CLV)": accumulation_pressure,
         "Rasio volume naik hari ini": up_volume_ratio,
         "OBV proxy naik": "Ya" if obv_rising else "Tidak",
@@ -483,7 +520,7 @@ with st.sidebar:
     risk_pct = st.slider("Risiko per transaksi (%)", 0.5, 2.0, DEFAULT_RISK, 0.25)
     min_turnover = MIN_DAILY_TURNOVER
     st.markdown("**Filter turnover bertingkat**")
-    st.caption("Di bawah Rp5 miliar: NO TRADE • Rp5–10 miliar: WATCH • ≥Rp10 miliar: memenuhi ambang turnover BUY (tetap wajib konfirmasi teknikal dan akumulasi).")
+    st.caption("Di bawah Rp5 miliar: NO TRADE • Rp5–10 miliar: hanya EARLY BUY/WATCH jika setup awal valid • ≥Rp10 miliar: berpeluang BUY jika seluruh konfirmasi terpenuhi.")
     shortlist_size = st.selectbox("Maksimal saham diperiksa", [10, 20, 30, 40, 50], index=2)
     interval_choice = st.selectbox("Timeframe", ["5 menit (utama)", "15 menit (alternatif)"], index=0)
     owned_text = st.text_input("Ticker yang dimiliki (opsional, pisahkan koma)", placeholder="Contoh: BBCA, ANTM")
@@ -520,8 +557,8 @@ if market_open_now:
 else:
     st.warning(f"Status waktu lokal: {market_label} • Sinyal BUY dinonaktifkan sampai sesi reguler. Kalender libur bursa tidak terhubung.")
 st.info(
-    "Shortlist memakai rata-rata turnover 20D ≥Rp1 miliar. Turnover intraday <Rp5 miliar ditolak; Rp5–10 miliar hanya WATCH; BUY mensyaratkan ≥Rp10 miliar, "
-    "proxy akumulasi kuat (CLV ≥0,15 + volume candle naik ≥55% + OBV proxy naik), volume ≥1,20x, VWAP/EMA/MACD bullish, dan candle segar. "
+    "Shortlist memakai rata-rata turnover 20D ≥Rp1 miliar. Turnover intraday <Rp5 miliar ditolak; Rp5–10 miliar hanya dapat EARLY BUY/WATCH; BUY mensyaratkan ≥Rp10 miliar, "
+    "proxy akumulasi kuat (CLV ≥0,15 + volume candle naik ≥55% + OBV proxy naik), rata-rata volume 3 candle ≥1,20x, VWAP/EMA/MACD bullish, dan candle segar. "
     "Semua metrik akumulasi adalah proxy OHLCV, bukan data broker atau bukti bandar. Candle volume nol/invalid tidak boleh menghasilkan BUY maupun SELL."
 )
 
@@ -630,14 +667,14 @@ if scan:
 if "scalp_results" in st.session_state:
     df = st.session_state["scalp_results"].copy()
     st.subheader("🏆 Ranking kandidat scalping")
-    st.caption(f"Waktu scan: {st.session_state.get('scan_time','-')} • Interval: {st.session_state.get('scan_interval','-')} • BUY wajib turnover ≥Rp10M, proxy akumulasi kuat, volume ≥1,20x, trigger teknikal, dan data segar")
+    st.caption(f"Waktu scan: {st.session_state.get('scan_time','-')} • Interval: {st.session_state.get('scan_interval','-')} • BUY: turnover ≥Rp10M + akumulasi kuat + volume 3 candle ≥1,20x; EARLY BUY: turnover ≥Rp5M + akumulasi awal + trigger teknikal")
     candidates = df[df["Sinyal"] == "BUY"]
     a, b, c, d = st.columns(4)
     a.metric("BUY", len(candidates))
     b.metric("SELL / EXIT", int((df["Sinyal"] == "SELL / EXIT").sum()))
-    c.metric("Watch / Wait", int((df["Sinyal"] == "WATCH / WAIT").sum()))
-    d.metric("No Trade", int((df["Sinyal"] == "NO TRADE").sum()))
-    signal_priority = {"BUY": 0, "SELL / EXIT": 1, "WATCH / WAIT": 2, "NO TRADE": 3}
+    c.metric("EARLY BUY", int((df["Sinyal"] == "EARLY BUY").sum()))
+    d.metric("Watch / No Trade", int(df["Sinyal"].isin(["WATCH / WAIT", "NO TRADE"]).sum()))
+    signal_priority = {"BUY": 0, "EARLY BUY": 1, "SELL / EXIT": 2, "WATCH / WAIT": 3, "NO TRADE": 4}
     df["_prioritas"] = df["Sinyal"].map(signal_priority).fillna(9)
     df = df.sort_values(["_prioritas", "Skor", "Avg nilai transaksi 20D (Rp)"], ascending=[True, False, False]).drop(columns=["_prioritas"])
     st.session_state["scalp_results"] = df
@@ -645,7 +682,7 @@ if "scalp_results" in st.session_state:
     st.markdown("#### ⭐ Top 5 kandidat hasil ranking")
     # Defensive guard: pastikan kolom tampilan tersedia sebelum memilih kolom.
     display_cols = ["Kode", "Harga entry indikatif", "Sinyal", "Skor", "RSI intraday",
-                    "Volume x 20 candle", "Status volume", "Nilai transaksi hari ini (estimasi Rp)",
+                    "Volume x 20 candle (avg 3 candle)", "Status volume", "Nilai transaksi hari ini (estimasi Rp)",
                     "Kategori turnover", "Status akumulasi", "Tekanan akumulasi (CLV)", "OBV proxy naik", "Waktu candle terakhir",
                     "Stop loss", "TP1 (1R)", "TP2 (2R)", "TP3 (3R)", "Lot estimasi",
                     "Risiko estimasi (Rp)", "Catatan"]
@@ -669,7 +706,9 @@ if "scalp_results" in st.session_state:
             "TP2 (2R)": st.column_config.NumberColumn(format="Rp %.2f"),
             "TP3 (3R)": st.column_config.NumberColumn(format="Rp %.2f"),
             "Skor": st.column_config.ProgressColumn(min_value=0, max_value=100),
-            "Volume x 20 candle": st.column_config.NumberColumn(format="%.2fx"),
+            "Volume x 20 candle (avg 3 candle)": st.column_config.NumberColumn(format="%.2fx"),
+            "Volume candle terakhir x baseline": st.column_config.NumberColumn(format="%.2fx"),
+            "Volume 3 candle x baseline": st.column_config.NumberColumn(format="%.2fx"),
             "Avg nilai transaksi 20D (Rp)": st.column_config.NumberColumn(format="Rp %.0f"),
             "Nilai posisi (Rp)": st.column_config.NumberColumn(format="Rp %.0f"),
             "Risiko estimasi (Rp)": st.column_config.NumberColumn(format="Rp %.0f"),
@@ -682,8 +721,8 @@ if "scalp_results" in st.session_state:
         mime="text/csv"
     )
     st.subheader("📋 Rencana transaksi kandidat")
-    st.caption("BUY hanya aktif jika sesi terdeteksi, data segar, turnover hari ini ≥Rp10 miliar, proxy akumulasi kuat, volume valid, dan trigger teknikal lengkap. SELL/EXIT adalah peringatan untuk posisi yang sudah dimiliki, bukan rekomendasi short. Kalender libur BEI belum terhubung.")
-    selectable = df[df["Sinyal"].isin(["BUY", "SELL / EXIT", "WATCH / WAIT"])]
+    st.caption("BUY memerlukan turnover ≥Rp10 miliar dan konfirmasi penuh. EARLY BUY memerlukan turnover ≥Rp5 miliar dan proxy akumulasi awal; gunakan ukuran posisi lebih kecil dan tunggu konfirmasi. SELL/EXIT hanya untuk saham yang Anda tandai dimiliki. Data OHLCV bukan bukti broker flow/bandar.")
+    selectable = df[df["Sinyal"].isin(["BUY", "EARLY BUY", "SELL / EXIT", "WATCH / WAIT"])]
     if not selectable.empty:
         choice = st.selectbox("Pilih saham", selectable["Kode"].tolist())
         row = selectable[selectable["Kode"] == choice].iloc[0]
@@ -703,7 +742,7 @@ if "scalp_results" in st.session_state:
 
 st.divider()
 st.caption(
-    "GOLDEN SMART MONEY AI • Scalping v1.8 Signal Integrity. Risiko default 1% = Rp100.000 dari modal Rp10 juta. "
+    "GOLDEN SMART MONEY AI • Scalping v1.9 Early Accumulation. Risiko default 1% = Rp100.000 dari modal Rp10 juta. "
     "Lot dibatasi risiko dan modal. Estimasi risiko belum memasukkan biaya broker dan slippage aktual."
 )
 
