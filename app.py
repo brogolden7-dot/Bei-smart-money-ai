@@ -418,6 +418,12 @@ def analyze_intraday(ticker, frame, daily_info, capital, risk_pct,
         "Volume 3 candle x baseline": vol_last3_ratio,
         "Status volume": volume_status,
         "Avg nilai transaksi 20D (Rp)": avg_turnover,
+        # Kolom berikut dipakai oleh tabel ranking v1.5; sebelumnya dihitung
+        # tetapi belum dimasukkan ke hasil return, sehingga memicu KeyError.
+        "Nilai transaksi hari ini (estimasi Rp)": today_turnover,
+        "Status akumulasi": accumulation_status,
+        "Tekanan akumulasi (CLV)": accumulation_pressure,
+        "Rasio volume naik hari ini": up_volume_ratio,
         "Skor": int(score), "Sinyal": signal,
         "Trend harian": "Uptrend" if daily_info["daily_trend"] else "Belum uptrend",
         "MACD bullish": "Ya" if macd_bull else "Tidak", "Breakout 6 candle": "Ya" if breakout else "Tidak",
@@ -578,10 +584,17 @@ if "scalp_results" in st.session_state:
     c.metric("No Trade", int((df["Sinyal"] == "NO TRADE").sum()))
     top5 = df.sort_values(["Skor", "Avg nilai transaksi 20D (Rp)"], ascending=[False, False]).head(5)
     st.markdown("#### ⭐ Top 5 kandidat hasil ranking")
+    # Defensive guard: pastikan kolom tampilan tersedia sebelum memilih kolom.
+    display_cols = ["Kode", "Harga entry indikatif", "Sinyal", "Skor", "RSI intraday",
+                    "Volume x 20 candle", "Status volume", "Nilai transaksi hari ini (estimasi Rp)",
+                    "Status akumulasi", "Tekanan akumulasi (CLV)", "Waktu candle terakhir",
+                    "Stop loss", "TP1 (1R)", "TP2 (2R)", "TP3 (3R)", "Lot estimasi",
+                    "Risiko estimasi (Rp)", "Catatan"]
+    for col in display_cols:
+        if col not in top5.columns:
+            top5[col] = "Tidak tersedia"
     st.dataframe(
-        top5[["Kode", "Harga entry indikatif", "Sinyal", "Skor", "RSI intraday",
-              "Volume x 20 candle", "Status volume", "Nilai transaksi hari ini (estimasi Rp)", "Status akumulasi", "Tekanan akumulasi (CLV)", "Waktu candle terakhir", "Stop loss", "TP1 (1R)", "TP2 (2R)", "TP3 (3R)",
-              "Lot estimasi", "Risiko estimasi (Rp)", "Catatan"]],
+        top5[display_cols],
         use_container_width=True, hide_index=True
     )
     st.dataframe(
