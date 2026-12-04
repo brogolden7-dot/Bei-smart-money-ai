@@ -262,7 +262,8 @@ def daily_quality(frame):
 
 def analyze_intraday(ticker, frame, daily_info, capital, risk_pct,
                      interval="5m", market_open=False,
-                     min_turnover=MIN_DAILY_TURNOVER, buy_turnover=BUY_DAILY_TURNOVER):
+                     min_turnover=MIN_DAILY_TURNOVER, buy_turnover=BUY_DAILY_TURNOVER,
+                     owned_tickers=None):
     now = datetime.now(JAKARTA)
     x, last_candle_ts, age_minutes = completed_intraday_frame(frame, interval, now)
     if len(x) < 25 or last_candle_ts is None:
@@ -376,11 +377,14 @@ def analyze_intraday(ticker, frame, daily_info, capital, risk_pct,
     # Anti-chasing: breakout tidak boleh menjadi alasan membeli jika harga terlalu jauh dari VWAP.
     entry_ok = (above_vwap and distance_vwap <= 1.0 and 48 <= rsi_now <= 68
                 and intraday_up and macd_bull and macd_rising)
-    # SELL/EXIT adalah peringatan keluar untuk posisi yang sudah dimiliki, bukan sinyal short.
+    # SELL/EXIT hanya boleh muncul untuk ticker yang dinyatakan dimiliki pengguna.
+    owned_tickers = owned_tickers or set()
+    ticker_code = ticker.replace(".JK", "").upper()
+    is_owned = ticker_code in owned_tickers
     sell_exit_raw = (price < vwap_now and ema9_now < ema20_now and not macd_bull
                      and (distribution_ok or accumulation_pressure < -0.05))
-    # Jangan keluarkan SELL/EXIT dari candle lama atau di luar sesi.
-    sell_exit = bool(market_open and candle_fresh and sell_exit_raw)
+    # Volume nol/invalid membatalkan seluruh sinyal; SELL bukan sinyal short.
+    sell_exit = bool(is_owned and market_open and candle_fresh and volume_status == "VOLUME VALID" and sell_exit_raw)
     atr_stop = price - 1.2 * atr_now if atr_now > 0 else price * 0.99
     support_stop = support * 0.998
     stop = max(atr_stop, support_stop)
@@ -411,6 +415,7 @@ def analyze_intraday(ticker, frame, daily_info, capital, risk_pct,
     elif not buy_turnover_ok: warnings.append("Turnover Rp5–10 miliar: hanya WATCH, belum memenuhi prioritas BUY Rp10 miliar")
     if not accumulation_ok: warnings.append("Proxy akumulasi belum kuat: CLV ≥0,15 + volume candle naik ≥55% + OBV meningkat belum terpenuhi")
     if volume_status != "VOLUME VALID": warnings.append(volume_status)
+    if sell_exit_raw and not is_owned: warnings.append("Tekanan jual terindikasi, tetapi ticker belum dicatat sebagai posisi dimiliki; bukan sinyal SELL")
     elif vol_ratio < 1.2: warnings.append(f"Volume belum konfirmasi ({vol_ratio:.2f}x < 1,20x)")
     if stop_pct > 2.5: warnings.append("Jarak SL >2,5%: kurang ideal untuk scalping")
     if rsi_now > 70: warnings.append("RSI terlalu panas")
@@ -423,7 +428,9 @@ def analyze_intraday(ticker, frame, daily_info, capital, risk_pct,
     buy_ok = (market_open and candle_fresh and liquidity_ok and buy_turnover_ok and accumulation_ok and entry_ok and
               volume_status == "VOLUME VALID" and np.isfinite(vol_ratio) and vol_ratio >= 1.2 and
               stop_pct <= 2.5 and lots > 0 and risk_per_share > 0 and score >= 75)
-    if sell_exit:
+    if volume_status != "VOLUME VALID" or not candle_fresh or not market_open:
+        signal = "NO TRADE"
+    elif sell_exit:
         signal = "SELL / EXIT"
     elif buy_ok:
         signal = "BUY"
@@ -457,6 +464,8 @@ def analyze_intraday(ticker, frame, daily_info, capital, risk_pct,
         "Rasio volume naik hari ini": up_volume_ratio,
         "OBV proxy naik": "Ya" if obv_rising else "Tidak",
         "Turnover hari ini lolos": "Ya" if today_turnover_ok else "Tidak",
+        "Ticker dimiliki": "Ya" if is_owned else "Tidak",
+        "Tekanan jual terindikasi": "Ya" if sell_exit_raw else "Tidak",
         "Trigger SELL/EXIT": "Ya" if sell_exit else "Tidak",
         "Skor": int(score), "Sinyal": signal,
         "Trend harian": "Uptrend" if daily_info["daily_trend"] else "Belum uptrend",
@@ -477,9 +486,11 @@ with st.sidebar:
     st.caption("Di bawah Rp5 miliar: NO TRADE • Rp5–10 miliar: WATCH • ≥Rp10 miliar: memenuhi ambang turnover BUY (tetap wajib konfirmasi teknikal dan akumulasi).")
     shortlist_size = st.selectbox("Maksimal saham diperiksa", [10, 20, 30, 40, 50], index=2)
     interval_choice = st.selectbox("Timeframe", ["5 menit (utama)", "15 menit (alternatif)"], index=0)
+    owned_text = st.text_input("Ticker yang dimiliki (opsional, pisahkan koma)", placeholder="Contoh: BBCA, ANTM")
+    owned_tickers = {x.strip().upper().replace(".JK", "") for x in owned_text.split(",") if x.strip()}
     uploaded = st.file_uploader("Upload CSV hasil validasi Yahoo", type=["csv"])
     scan = st.button("🚀 SCAN SCALPING", type="primary", use_container_width=True)
-    st.caption("Kesegaran candle diperiksa otomatis. Data Yahoo bukan feed broker real-time; verifikasi harga dan antrean di aplikasi sekuritas.")
+    st.caption("SELL/EXIT hanya untuk ticker yang Anda isi sebagai posisi dimiliki. Volume nol/invalid atau candle usang otomatis NO TRADE. Data Yahoo bukan feed real-time.")
 
 # Load the user's validated universe file from the same repository if present.
 try:
@@ -511,7 +522,7 @@ else:
 st.info(
     "Shortlist memakai rata-rata turnover 20D ≥Rp1 miliar. Turnover intraday <Rp5 miliar ditolak; Rp5–10 miliar hanya WATCH; BUY mensyaratkan ≥Rp10 miliar, "
     "proxy akumulasi kuat (CLV ≥0,15 + volume candle naik ≥55% + OBV proxy naik), volume ≥1,20x, VWAP/EMA/MACD bullish, dan candle segar. "
-    "Semua metrik akumulasi adalah proxy OHLCV, bukan data broker atau bukti bandar."
+    "Semua metrik akumulasi adalah proxy OHLCV, bukan data broker atau bukti bandar. Candle volume nol/invalid tidak boleh menghasilkan BUY maupun SELL."
 )
 
 if scan:
@@ -584,7 +595,7 @@ if scan:
                             if len(x) < 25:
                                 analysis_diag.append({"Tahap":"Analisis intraday","Ticker":ticker,"Status":"CANDLE KURANG","Baris":len(x),"Detail":"Minimal 25 candle selesai diperlukan"})
                             else:
-                                row = analyze_intraday(ticker, frame, daily_lookup[ticker], capital, risk_pct, interval, market_open_now, min_turnover, BUY_DAILY_TURNOVER)
+                                row = analyze_intraday(ticker, frame, daily_lookup[ticker], capital, risk_pct, interval, market_open_now, min_turnover, BUY_DAILY_TURNOVER, owned_tickers)
                                 if row:
                                     row["Interval"] = interval
                                     results.append(row)
@@ -692,7 +703,7 @@ if "scalp_results" in st.session_state:
 
 st.divider()
 st.caption(
-    "GOLDEN SMART MONEY AI • Scalping v1.6 Risk-Controlled. Risiko default 1% = Rp200.000 dari modal Rp10 juta. "
+    "GOLDEN SMART MONEY AI • Scalping v1.8 Signal Integrity. Risiko default 1% = Rp100.000 dari modal Rp10 juta. "
     "Lot dibatasi risiko dan modal. Estimasi risiko belum memasukkan biaya broker dan slippage aktual."
 )
 
