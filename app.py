@@ -306,7 +306,41 @@ def analyze_intraday(ticker, frame, daily_info, capital, risk_pct,
     breakout = price > recent_high
 
     avg_turnover = daily_info["avg_turnover"]
-    liquidity_ok = avg_turnover >= min_turnover
+    # Filter dasar likuiditas 20D menjaga shortlist tetap dapat diperdagangkan.
+    baseline_liquidity_ok = avg_turnover >= 1_000_000_000
+
+    # Estimasi nilai transaksi hari ini dari candle intraday (typical price x volume).
+    # Ini adalah proxy OHLCV, bukan turnover resmi bursa/tape transaksi.
+    today_mask = [jakarta_timestamp(ts).date() == now.date() for ts in x.index]
+    today_x = x.loc[today_mask].copy()
+    if not today_x.empty:
+        today_typical = (today_x["High"] + today_x["Low"] + today_x["Close"]) / 3
+        today_turnover = safe_float((today_typical * today_x["Volume"]).sum(), 0.0)
+        candle_range = (today_x["High"] - today_x["Low"]).replace(0, np.nan)
+        clv = ((2 * today_x["Close"] - today_x["High"] - today_x["Low"]) / candle_range).clip(-1, 1)
+        valid_flow = clv.notna() & today_x["Volume"].notna() & (today_x["Volume"] > 0)
+        if valid_flow.any():
+            accumulation_pressure = safe_float(
+                np.average(clv[valid_flow], weights=today_x.loc[valid_flow, "Volume"]), 0.0
+            )
+        else:
+            accumulation_pressure = 0.0
+        up_volume = safe_float(today_x.loc[today_x["Close"] >= today_x["Open"], "Volume"].sum(), 0.0)
+        total_today_volume = safe_float(today_x["Volume"].sum(), 0.0)
+        up_volume_ratio = up_volume / total_today_volume if total_today_volume > 0 else 0.0
+    else:
+        today_turnover, accumulation_pressure, up_volume_ratio = 0.0, 0.0, 0.0
+
+    today_turnover_ok = today_turnover >= min_turnover
+    accumulation_ok = accumulation_pressure >= 0.15 and up_volume_ratio >= 0.55
+    if accumulation_ok:
+        accumulation_status = "Akumulasi terindikasi"
+    elif accumulation_pressure <= -0.15 and up_volume_ratio <= 0.45:
+        accumulation_status = "Distribusi terindikasi"
+    else:
+        accumulation_status = "Netral / belum terkonfirmasi"
+
+    liquidity_ok = baseline_liquidity_ok and today_turnover_ok
     # Batas kesegaran otomatis: 10 menit untuk timeframe 5m, 20 menit untuk 15m.
     freshness_limit = 10 if interval == "5m" else 20
     candle_fresh = age_minutes is not None and age_minutes <= freshness_limit
@@ -398,7 +432,7 @@ with st.sidebar:
     st.header("⚙️ Pengaturan Scalping")
     capital = st.number_input("Modal trading (Rp)", min_value=1_000_000, value=DEFAULT_CAPITAL, step=500_000, format="%d")
     risk_pct = st.slider("Risiko per transaksi (%)", 0.5, 2.0, DEFAULT_RISK, 0.25)
-    min_turnover = st.number_input("Minimal rata-rata nilai transaksi 20D (Rp)", min_value=0, value=1_000_000_000, step=500_000_000, format="%d")
+    min_turnover = st.number_input("Minimal nilai transaksi hari ini (Rp)", min_value=1_000_000_000, value=10_000_000_000, step=1_000_000_000, format="%d")
     shortlist_size = st.selectbox("Maksimal saham diperiksa", [10, 20, 30, 40, 50], index=2)
     interval_choice = st.selectbox("Timeframe", ["5 menit (utama)", "15 menit (alternatif)"], index=0)
     uploaded = st.file_uploader("Upload CSV hasil validasi Yahoo", type=["csv"])
@@ -433,8 +467,8 @@ if market_open_now:
 else:
     st.warning(f"Status waktu lokal: {market_label} • Sinyal BUY dinonaktifkan sampai sesi reguler. Kalender libur bursa tidak terhubung.")
 st.info(
-    "Mode scalping memakai filter harian untuk likuiditas/tren, lalu memeriksa intraday hanya pada shortlist "
-    "saham paling likuid. Akumulasi bandar/broker flow tidak tersedia dari data OHLCV ini."
+    "Shortlist memakai rata-rata turnover 20D ≥Rp1 miliar. BUY mensyaratkan estimasi turnover intraday hari ini ≥ambang sidebar "
+    "serta proxy tekanan beli (CLV berbobot volume dan rasio volume candle naik). Ini indikasi OHLCV, bukan bukti akumulasi bandar/broker."
 )
 
 if scan:
@@ -470,13 +504,15 @@ if scan:
             st.error("Tidak ada data harian yang valid. Periksa log diagnostik di bawah; masalah terjadi sebelum filter intraday.")
         else:
             daily_before_filter = len(daily_df)
-            daily_df = daily_df[daily_df["avg_turnover"] >= min_turnover].copy()
-            d3.metric("Lolos likuiditas", len(daily_df))
+            # Shortlist awal memakai rata-rata turnover 20D >= Rp1 miliar.
+            # Ambang Rp10 miliar diterapkan pada turnover intraday hari berjalan di analyze_intraday.
+            daily_df = daily_df[daily_df["avg_turnover"] >= 1_000_000_000].copy()
+            d3.metric("Lolos likuiditas 20D (≥Rp1M)", len(daily_df))
             if daily_df.empty:
                 d4.metric("Intraday berhasil", 0)
                 progress.empty()
                 status.empty()
-                st.warning(f"Ada {daily_before_filter} ticker dengan data harian, tetapi tidak ada yang mencapai batas likuiditas Rp{min_turnover:,.0f}. Turunkan batas hanya jika memang sesuai strategi; jangan dipaksa.")
+                st.warning(f"Ada {daily_before_filter} ticker dengan data harian, tetapi tidak ada yang mencapai rata-rata nilai transaksi 20D Rp1 miliar.")
             else:
                 daily_df = daily_df.sort_values(["daily_trend", "avg_turnover"], ascending=[False, False])
                 shortlist = daily_df.head(shortlist_size)["ticker"].tolist()
@@ -534,7 +570,7 @@ if scan:
 if "scalp_results" in st.session_state:
     df = st.session_state["scalp_results"].copy()
     st.subheader("🏆 Ranking kandidat scalping")
-    st.caption(f"Waktu scan: {st.session_state.get('scan_time','-')} • Interval: {st.session_state.get('scan_interval','-')} • BUY wajib volume valid ≥1,20x")
+    st.caption(f"Waktu scan: {st.session_state.get('scan_time','-')} • Interval: {st.session_state.get('scan_interval','-')} • BUY wajib turnover hari ini ≥ambang, proxy akumulasi positif, dan volume valid ≥1,20x")
     candidates = df[df["Sinyal"] == "BUY CANDIDATE"]
     a, b, c = st.columns(3)
     a.metric("BUY Candidate", len(candidates))
@@ -544,7 +580,7 @@ if "scalp_results" in st.session_state:
     st.markdown("#### ⭐ Top 5 kandidat hasil ranking")
     st.dataframe(
         top5[["Kode", "Harga entry indikatif", "Sinyal", "Skor", "RSI intraday",
-              "Volume x 20 candle", "Status volume", "Volume 3 candle x baseline", "Waktu candle terakhir", "Stop loss", "TP1 (1R)", "TP2 (2R)", "TP3 (3R)",
+              "Volume x 20 candle", "Status volume", "Nilai transaksi hari ini (estimasi Rp)", "Status akumulasi", "Tekanan akumulasi (CLV)", "Waktu candle terakhir", "Stop loss", "TP1 (1R)", "TP2 (2R)", "TP3 (3R)",
               "Lot estimasi", "Risiko estimasi (Rp)", "Catatan"]],
         use_container_width=True, hide_index=True
     )
@@ -574,7 +610,7 @@ if "scalp_results" in st.session_state:
         mime="text/csv"
     )
     st.subheader("📋 Rencana transaksi kandidat")
-    st.caption("BUY CANDIDATE hanya aktif saat sesi terdeteksi, data intraday lolos pemeriksaan kesegaran otomatis, likuiditas dan volume valid, serta trigger teknikal lengkap. Kalender libur BEI belum terhubung.")
+    st.caption("BUY CANDIDATE hanya aktif saat sesi terdeteksi, data intraday lolos pemeriksaan kesegaran otomatis, turnover harian dan proxy akumulasi lolos, volume valid, serta trigger teknikal lengkap. Kalender libur BEI belum terhubung.")
     selectable = df[df["Sinyal"].isin(["BUY CANDIDATE", "WATCH / WAIT"])]
     if not selectable.empty:
         choice = st.selectbox("Pilih saham", selectable["Kode"].tolist())
@@ -595,7 +631,7 @@ if "scalp_results" in st.session_state:
 
 st.divider()
 st.caption(
-    "GOLDEN SMART MONEY AI • Scalping v1.4.2 Bugfix. Risiko default 2% = Rp200.000 dari modal Rp10 juta. "
+    "GOLDEN SMART MONEY AI • Scalping v1.5 Turnover & Accumulation Proxy. Risiko default 2% = Rp200.000 dari modal Rp10 juta. "
     "Lot dibatasi risiko dan modal. Estimasi risiko belum memasukkan biaya broker dan slippage aktual."
 )
 
